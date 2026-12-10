@@ -54,10 +54,21 @@ async def ask_question(payload: AskRequest, db: AsyncSession = Depends(get_db)) 
     if version.ingestion_status != "READY":
         raise HTTPException(status_code=400, detail=f"Policy is not ready yet (status: {version.ingestion_status}).")
 
+    previous_question: str | None = None
     if payload.session_id is not None:
         session_obj = await db.get(ChatSession, payload.session_id)
         if session_obj is None or session_obj.version_id != payload.version_id:
             raise HTTPException(status_code=404, detail="Chat session not found for this policy version.")
+        prev_msg = (
+            await db.execute(
+                select(ChatMessage)
+                .where(ChatMessage.session_id == session_obj.id, ChatMessage.role == "user")
+                .order_by(ChatMessage.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if prev_msg is not None:
+            previous_question = (prev_msg.content_json or {}).get("question")
     else:
         session_obj = ChatSession(
             version_id=payload.version_id,
@@ -74,7 +85,7 @@ async def ask_question(payload: AskRequest, db: AsyncSession = Depends(get_db)) 
     db.add(user_msg)
     await db.flush()
 
-    answer = await answer_policy_question(db, payload.version_id, question)
+    answer = await answer_policy_question(db, payload.version_id, question, previous_question=previous_question)
 
     assistant_msg = ChatMessage(
         session_id=session_obj.id,

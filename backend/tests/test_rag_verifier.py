@@ -4,7 +4,13 @@ import pytest
 
 from app.ingestion.pdf_parser import parse_pdf
 from app.rag.clinical_terms import expand_layperson_query
-from app.rag.qa_service import RawCitation, RawClaim, RawPolicyAnswer, answer_policy_question
+from app.rag.qa_service import (
+    RawCitation,
+    RawClaim,
+    RawPolicyAnswer,
+    _find_missed_explicit_terms,
+    answer_policy_question,
+)
 from app.rag.retriever import RetrievedChunk
 from app.rag.verifier import SpanCoords, VerificationResult, verify_quote_against_page
 from tests.fixtures.generate_fixtures import create_synthetic_policy_pdf
@@ -179,3 +185,24 @@ async def test_qa_service_fail_closed_drops_hallucinated_quotes(monkeypatch):
     assert res.dropped_unverified_claims == 1
     assert len(res.searched_section_refs) == 1
     assert res.searched_section_refs[0].page_number == 3
+
+
+def test_reverse_zero_trust_detects_missed_explicit_term():
+    chunk = RetrievedChunk(
+        chunk_id=uuid.uuid4(),
+        clause_id=None,
+        section_path="11. Table of Benefits",
+        chunk_text="| Waiting Period for HIV AIDS Cover | Initial waiting period of 30 days |",
+        page_numbers=[24],
+        bboxes=[],
+        vector_score=0.7,
+        keyword_score=1.0,
+        rrf_score=0.05,
+    )
+    raw = RawPolicyAnswer(
+        status="AMBIGUOUS",
+        direct_answer="The policy does not mention HIV by name.",
+        claims=[],
+    )
+    hits = _find_missed_explicit_terms("wait so hiv has separate waiting period?", raw, [chunk])
+    assert hits == [("hiv", 1)]

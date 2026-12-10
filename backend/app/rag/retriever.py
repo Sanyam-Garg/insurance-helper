@@ -61,17 +61,17 @@ async def retrieve_hybrid_chunks(
     provider = llm_provider or get_llm_provider()
     query_vec = (await provider.embed_texts([expanded_query]))[0]
 
-    # 1. Vector top-12
+    # 1. Vector top-20
     distance_expr = PolicyChunk.embedding.cosine_distance(query_vec)
     vec_stmt = (
         select(PolicyChunk, (1.0 - distance_expr).label("sim"))
         .where(PolicyChunk.version_id == version_id, PolicyChunk.embedding.is_not(None))
         .order_by(distance_expr)
-        .limit(12)
+        .limit(20)
     )
     vec_rows = (await session.execute(vec_stmt)).all()
 
-    # 2. Keyword top-12 using OR-joined tsquery over clinical synonyms + user tokens
+    # 2. Keyword top-20 using OR-joined tsquery over clinical synonyms + user tokens
     ts_str = _build_or_tsquery(query, added_synonyms)
     kw_rows = []
     if ts_str:
@@ -81,11 +81,18 @@ async def retrieve_hybrid_chunks(
             select(PolicyChunk, kw_rank.label("rank"))
             .where(PolicyChunk.version_id == version_id, PolicyChunk.tsv.op("@@")(ts_query))
             .order_by(kw_rank.desc())
-            .limit(12)
+            .limit(20)
         )
         kw_rows = (await session.execute(kw_stmt)).all()
 
-    # 3. Reciprocal Rank Fusion (k=60)
+    # 3. Reciprocal Rank Fusion (k=60) + distinct query-token coverage boost
+    #    Prevents generic terms like "period" from outranking exact hits like "hiv".
+    query_terms = [
+        t.lower() for t in _TOKEN_RE.findall(query) if t.lower() not in _STOPWORDS
+    ]
+    unique_query_terms = list(dict.fromkeys(query_terms))
+    syn_terms = [t.lower() for s in added_synonyms for t in _TOKEN_RE.findall(s) if t.lower() not in _STOPWORDS]
+
     merged: dict[uuid.UUID, RetrievedChunk] = {}
     for rank_idx, (chunk, sim) in enumerate(vec_rows):
         sim_val = float(sim or 0.0)
@@ -124,6 +131,17 @@ async def retrieve_hybrid_chunks(
         )
         rc.keyword_score = max(rc.keyword_score, kw_val)
         rc.rrf_score += 1.0 / (60.0 + rank_idx + 1)
+
+    # Distinct query-token coverage boost
+    for rc in merged.values():
+        hay = (rc.section_path + " " + rc.chunk_text).lower()
+        if unique_query_terms:
+            matched_q = sum(1 for t in unique_query_terms if re.search(rf"\b{re.escape(t)}\b", hay))
+            rc.rrf_score += 0.03 * (matched_q / len(unique_query_terms))
+        if syn_terms:
+            matched_s = sum(1 for t in dict.fromkeys(syn_terms) if re.search(rf"\b{re.escape(t)}\b", hay))
+            if matched_s > 0:
+                rc.rrf_score += 0.01
 
     ranked = sorted(merged.values(), key=lambda c: c.rrf_score, reverse=True)[:top_k]
 

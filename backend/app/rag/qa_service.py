@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from typing import Literal
 
@@ -82,25 +83,24 @@ class VerifiedPolicyAnswer(BaseModel):
 _SYSTEM_PROMPT = """You are a careful, plain-English health insurance explainer helping someone with ZERO medical or insurance background.
 
 HOW TO ANSWER:
-1. Scan ALL POLICY EXCERPTS carefully. Users ask in everyday words (e.g., "MRI scan", "kidney stones", "cataract eye surgery", "private room", "heart stents"). Match them to policy terms:
-   - "MRI scan" / "CT scan" / "blood test" -> covered/excluded under "diagnostics and evaluation" / "Investigation & Evaluation".
-   - "kidney stones" -> "Calculi in urinary system".
-   - "cataract eye surgery" -> "Cataract Treatment" / "Cataract".
-   If an excerpt covers, caps, puts a waiting period on, OR excludes the user's topic, extract it into `claims` and set `status = "ANSWERED"`. If the question has multiple parts (such as coverage AND waiting period or sub-limits), include a separate claim with its own citation for each part found in the excerpts.
-2. SPECIFIC SURGERIES OR TREATMENTS NOT NAMED INDIVIDUALLY:
-   Health insurance policies do NOT list every individual surgery (like "heart stents", "appendix surgery", or "knee ligament repair") by name. If the user asks about a specific medically necessary surgery/procedure that is NOT named in the excerpts AND NOT explicitly excluded, DO NOT simply stop at "not mentioned" if the excerpts include general **Inpatient Care** (hospitalization, surgeon fees, operation theatre, surgical appliances, ICU/ICCU) or **Day Care Treatments**!
-   Instead:
+1. Scan EVERY line and EVERY table row in POLICY EXCERPTS carefully before concluding anything is missing! Users ask in everyday words (e.g., "MRI scan", "kidney stones", "cataract", "HIV", "heart stents").
+   - Check Markdown table rows carefully (for example, `Waiting Period and specific Sublimits for HIV AIDS Cover | For HIV/AIDS cover: a. Initial waiting period of 30 days...`).
+   - Match everyday words to policy terms ("MRI scan" -> "diagnostics and evaluation" / "Investigation & Evaluation"; "kidney stones" -> "Calculi in urinary system").
+   If ANY excerpt covers, caps, puts a waiting period on, OR excludes the user's topic, extract it into `claims` and set `status = "ANSWERED"`. If the question has multiple parts (such as coverage AND waiting period or sub-limits), include a separate claim with its own citation for each part found.
+2. SPECIFIC SURGERIES OR DEVICES NOT NAMED INDIVIDUALLY:
+   ONLY when you have confirmed that the user's specific surgery/device (like "heart stents" or "appendix removal") does NOT appear anywhere in ANY excerpt AND is not explicitly excluded, check whether general **Inpatient Care** (hospitalization, surgeon fees, operation theatre, surgical appliances, ICU/ICCU) or **Day Care Treatments** applies:
    - Set `status = "AMBIGUOUS"`.
-   - Start `direct_answer` honestly: "The policy does not mention [specific surgery/device] by name, so there is no special named limit shown here. However, standard hospitalization/surgery rules apply..."
-   - Extract `claims` citing the verbatim Inpatient Care / Surgeon / Surgical Appliances / ICCU / Day Care / Waiting Period excerpts so the user sees the exact general coverage rules and waiting periods.
-3. ONLY set `status = "NOT_MENTIONED_IN_POLICY"` and `claims = []` when the question is completely outside the policy or unrelated to medical hospitalization covered in the excerpts (for example, pet veterinary bills or cosmetic teeth whitening when not mentioned anywhere). When doing so, state clearly in `direct_answer` that the uploaded policy does not mention the topic—never guess or invent benefits.
+   - Start `direct_answer` honestly saying the policy does not list that specific procedure by name, and explain the general hospitalization/surgery rules that apply.
+   - Cite the verbatim Inpatient Care / Surgeon / Surgical Appliances / Day Care / Waiting Period excerpts.
+   NEVER claim a term is not mentioned if that term (like HIV, AIDS, Cataract, Disability) actually appears in ANY excerpt!
+3. ONLY set `status = "NOT_MENTIONED_IN_POLICY"` and `claims = []` when the question is completely outside the policy or unrelated to medical hospitalization covered in the excerpts (for example, pet veterinary bills or cosmetic teeth whitening). State clearly in `direct_answer` that the uploaded policy does not mention the topic.
 4. For EVERY claim in `claims`, include at least 1 citation with:
    - `page_number`: an integer page number from that excerpt's `Pages: [...]` header.
    - `source_quote`: an EXACT, VERBATIM substring (at least 5 words) copied character-for-character from that excerpt. Never paraphrase, abbreviate with "...", or alter numbers inside `source_quote`.
 5. PLAIN-LANGUAGE REQUIREMENT:
    - Keep responses concise (at most 3 claims and at most 3 jargon_terms per claim).
    - Write `direct_answer` and `plain_english_explanation` in warm, simple 6th-grade English.
-   - Whenever ANY medical term (e.g., Cataract, Calculi, ICCU, Surgical Appliances, Investigation & Evaluation, Day Care, PED) or insurance term (e.g., Sub-limit, Waiting Period, Proportionate Deduction, Co-payment, Indemnify) appears, add an entry to `jargon_terms` explaining it clearly."""
+   - Whenever ANY medical term (e.g., Cataract, Calculi, ICCU, HIV/AIDS, Surgical Appliances, Investigation & Evaluation, Day Care, PED) or insurance term (e.g., Sub-limit, Waiting Period, Proportionate Deduction, Co-payment, Indemnify) appears, add an entry to `jargon_terms` explaining it clearly."""
 
 
 def _build_searched_section_refs(chunks: list[RetrievedChunk]) -> list[SearchedSectionRef]:
@@ -188,18 +188,51 @@ async def _verify_raw_answer(
     return verified_claims, failed_quotes, dropped_count
 
 
+_GENERIC_QUERY_TERMS = {
+    "what", "about", "wait", "waiting", "period", "periods", "policy", "cover", "covered",
+    "coverage", "does", "have", "separate", "special", "mention", "specific", "surgery",
+    "treatment", "claim", "claims", "limit", "limits", "expense", "expenses", "there", "with",
+}
+
+
+def _find_missed_explicit_terms(question: str, raw: RawPolicyAnswer, chunks: list[RetrievedChunk]) -> list[tuple[str, int]]:
+    """Detect if the model claimed a topic isn't named even though a specific query keyword appears in chunks."""
+    denied = raw.status == "NOT_MENTIONED_IN_POLICY" or bool(
+        re.search(r"does not (?:mention|list|specify)|not mention(?:ed)? .* by name", raw.direct_answer, re.I)
+    )
+    if not denied:
+        return []
+    tokens = [
+        t.lower()
+        for t in re.findall(r"[a-zA-Z0-9]{3,}", question)
+        if t.lower() not in _GENERIC_QUERY_TERMS
+    ]
+    hits: list[tuple[str, int]] = []
+    for tok in dict.fromkeys(tokens):
+        for idx, ch in enumerate(chunks, start=1):
+            if re.search(rf"\b{re.escape(tok)}\b", ch.chunk_text, re.I):
+                hits.append((tok, idx))
+                break
+    return hits
+
+
 async def answer_policy_question(
     session: AsyncSession,
     version_id: uuid.UUID,
     question: str,
     llm_provider: LLMProvider | None = None,
+    previous_question: str | None = None,
 ) -> VerifiedPolicyAnswer:
     """Run hybrid retrieval, structured LLM generation, and fail-closed quote verification."""
     provider = llm_provider or get_llm_provider()
+    retrieval_query = question
+    if previous_question and len(question.split()) <= 7 and any(w in question.lower().split() for w in ("it", "its", "this", "that", "they", "them")):
+        retrieval_query = f"{previous_question} {question}"
+
     chunks, expanded_terms, low_evidence = await retrieve_hybrid_chunks(
         session=session,
         version_id=version_id,
-        query=question,
+        query=retrieval_query,
         llm_provider=provider,
         top_k=6,
     )
@@ -219,7 +252,9 @@ async def answer_policy_question(
 
     context_str = _format_context(chunks)
     allowed_pages = sorted({p for ch in chunks for p in ch.page_numbers})
+    history_note = f"PREVIOUS USER QUESTION IN THREAD: {previous_question}\n" if previous_question else ""
     user_prompt = (
+        f"{history_note}"
         f"USER QUESTION: {question}\n\n"
         f"POLICY EXCERPTS:\n{context_str}\n\n"
         "Remember: Only state facts explicitly present in POLICY EXCERPTS, copy verbatim source_quote strings, "
@@ -227,6 +262,19 @@ async def answer_policy_question(
     )
 
     raw = await provider.generate_json(_SYSTEM_PROMPT, user_prompt, RawPolicyAnswer)
+
+    # Reverse zero-trust consistency check: catch false negatives when query terms appear verbatim in excerpts
+    missed_hits = _find_missed_explicit_terms(question, raw, chunks)
+    if missed_hits:
+        hint_lines = [f"- Term '{tok}' appears verbatim in EXCERPT {idx}" for tok, idx in missed_hits]
+        correction_prompt = (
+            f"{user_prompt}\n\n"
+            "CORRECTION REQUIRED:\n"
+            "You claimed the policy does not mention the topic, yet these query terms appear verbatim in the excerpts:\n"
+            + "\n".join(hint_lines)
+            + "\nRe-read those exact excerpts (including Markdown table rows) and answer using their verbatim source_quote strings with status='ANSWERED'."
+        )
+        raw = await provider.generate_json(_SYSTEM_PROMPT, correction_prompt, RawPolicyAnswer)
     if raw.status == "NOT_MENTIONED_IN_POLICY":
         return VerifiedPolicyAnswer(
             status="NOT_MENTIONED_IN_POLICY",
