@@ -1,0 +1,28 @@
+# Real user policies & local runtime data (NEVER commit)
+real-policies/
+data/
+*.pdf
+!backend/tests/fixtures/*.pdf
+
+# Environment & secrets
+.env
+.env.local
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/next-env.d.ts
+frontend/public/pdf.worker.min.mjs
+*.tsbuildinfo
+
+# Debug & eval outputs
+debug_output/
+.DS_Store
