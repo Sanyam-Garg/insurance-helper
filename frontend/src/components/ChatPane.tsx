@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   BookOpen,
@@ -50,6 +50,11 @@ export default function ChatPane({
   onSelectCitation,
 }: ChatPaneProps) {
   const [input, setInput] = useState("");
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [turns.length, loading]);
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -135,6 +140,7 @@ export default function ChatPane({
             <span>{error}</span>
           </div>
         )}
+        <div ref={messagesEndRef} />
       </div>
 
       <form onSubmit={handleSubmit} className="border-t border-slate-200 bg-white p-3">
